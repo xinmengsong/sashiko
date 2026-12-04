@@ -810,6 +810,11 @@ pub struct DevinCliSettings {
 pub struct AiSettings {
     pub provider: String,
     pub model: String,
+    /// Path of a TOML file listing the models a submitter may select for one
+    /// review with `sashiko-cli submit --model <name>`; see
+    /// `model_allowlist`. Unset means no submission may choose a model.
+    #[serde(default)]
+    pub models_file: Option<String>,
     #[serde(default = "default_max_input_tokens")]
     pub max_input_tokens: usize,
     #[serde(default = "default_max_interactions")]

@@ -1659,6 +1659,8 @@ async fn run_benchmark_reviews(
         skip_patch_ids,
         // Each patchset's review sets this from the gate.
         related_preexisting: Default::default(),
+        // Benchmarks run every patchset on the configured model.
+        ai_model: None,
     };
     let reviewer = Arc::new(
         Reviewer::new(db.clone(), settings.clone())

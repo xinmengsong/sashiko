@@ -52,6 +52,7 @@ sashiko-cli submit [OPTIONS] [INPUT]
 | `--baseline <REF>` | Baseline commit for mbox injection. |
 | `--skip-subject <PATTERN>` | Skip patches matching subject pattern (supports wildcards, e.g. `mm:*`). May be specified multiple times. |
 | `--only-subject <PATTERN>` | Only review patches matching subject pattern. May be specified multiple times. |
+| `-m, --model <NAME>` | Review with this model instead of the server's default. `NAME` is one of the names `sashiko-cli models` lists; the server refuses any other. Not supported with `--type thread`. |
 
 **Examples:**
 
@@ -78,6 +79,16 @@ Show server status and queue statistics.
 
 ```
 sashiko-cli status
+```
+
+### models
+
+List the models `submit --model` accepts on this server, and the default a
+submission gets when it names none. The list is the server's allowlist
+(`ai.models_file`).
+
+```
+sashiko-cli models
 ```
 
 ### list

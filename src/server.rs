@@ -1084,6 +1084,7 @@ pub fn build_router(
         .route("/api/health", get(health_check))
         .merge(stats_routes)
         .route("/api/config", get(get_config))
+        .route("/api/models", get(list_models))
         .route("/api/lists", get(list_mailing_lists))
         .route("/api/patchsets", get(list_patchsets))
         .route("/api/messages", get(list_messages))
@@ -1251,6 +1252,56 @@ fn generate_synthetic_id(prefix: &str) -> String {
     )
 }
 
+/// Checks a submitter's `model` against the allowlist and returns the name as
+/// the allowlist spells it. The error is the text shown to the submitter.
+fn resolve_requested_model(
+    ai: &crate::settings::AiSettings,
+    name: &str,
+) -> std::result::Result<String, String> {
+    let name = name.trim();
+    if !crate::model_allowlist::is_valid_model_name(name) {
+        return Err(
+            "Invalid model name. Run `sashiko-cli models` to list the models this server allows."
+                .to_string(),
+        );
+    }
+    let allowlist =
+        crate::model_allowlist::ModelAllowlist::load_configured(ai.models_file.as_deref())
+            .map_err(|e| {
+                error!("Cannot load the model allowlist: {e:#}");
+                "The server's model allowlist cannot be read. Tell the administrator.".to_string()
+            })?;
+    if allowlist.models.is_empty() {
+        return Err("This server does not allow choosing a model.".to_string());
+    }
+    match allowlist.resolve(name) {
+        Some(entry) => Ok(entry.name.clone()),
+        None => Err(format!(
+            "Unknown model '{}'. Available: {}",
+            name,
+            allowlist.names().join(", ")
+        )),
+    }
+}
+
+/// Lists the models a submission may name, and the default it gets otherwise.
+async fn list_models(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<ModelsResponse>, StatusCode> {
+    let ai = &state.settings.ai;
+    let allowlist =
+        crate::model_allowlist::ModelAllowlist::load_configured(ai.models_file.as_deref())
+            .map_err(|e| {
+                error!("Cannot load the model allowlist: {e:#}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+    Ok(Json(ModelsResponse {
+        default_model: ai.model.clone(),
+        default_name: allowlist.name_of_model(&ai.model).map(str::to_string),
+        models: allowlist.models,
+    }))
+}
+
 async fn submit_patch(
     auth: crate::auth::OptionalAuthUser,
     // Logged on a refusal to give an operator something to grep for. It is
@@ -1282,12 +1333,29 @@ async fn submit_patch(
         .await
         .map_err(IntoResponse::into_response)?;
 
+    // Refuse a model the allowlist does not have before anything is queued,
+    // so the submitter hears about it now and not from a failed review.
+    let requested_model = match &payload {
+        SubmitRequest::Inject { model, .. }
+        | SubmitRequest::Remote { model, .. }
+        | SubmitRequest::RemoteRange { model, .. } => model.as_deref(),
+        SubmitRequest::Thread { .. } => None,
+    };
+    let requested_model = match requested_model {
+        Some(name) => Some(
+            resolve_requested_model(&state.settings.ai, name)
+                .map_err(|msg| (StatusCode::BAD_REQUEST, msg).into_response())?,
+        ),
+        None => None,
+    };
+
     match payload {
         SubmitRequest::Inject {
             raw,
             base_commit,
             skip_subjects,
             only_subjects,
+            model: _,
         } => {
             // A baseline that names no commit would be resolved as a ref,
             // or reach git and the review log verbatim.
@@ -1304,7 +1372,31 @@ async fn submit_patch(
             }
 
             let id = generate_synthetic_id("inject");
-            info!("Received raw mbox injection: {} (len: {})", id, raw.len());
+            info!(
+                "Received raw mbox injection: {} (len: {}, model: {})",
+                id,
+                raw.len(),
+                requested_model.as_deref().unwrap_or("default")
+            );
+
+            // The patchset's root message is either this submission ID or one
+            // of the mbox's own Message-IDs, so the choice is filed under all
+            // of them. A submission without a model clears an earlier choice
+            // for the same messages.
+            let mut request_ids = vec![id.clone()];
+            for msg in crate::mbox::split_mbox(raw.as_bytes()).iter().take(101) {
+                if let Ok((metadata, _)) = crate::patch::parse_email(msg) {
+                    request_ids.push(metadata.message_id);
+                }
+            }
+            if let Err(e) = state
+                .db
+                .set_model_requests(&request_ids, requested_model.as_deref())
+                .await
+            {
+                error!("Failed to record the requested model for {}: {}", id, e);
+                return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
 
             let submitted_at = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1337,12 +1429,14 @@ async fn submit_patch(
             repo,
             skip_subjects,
             only_subjects,
+            model: _,
         }
         | SubmitRequest::RemoteRange {
             sha,
             repo,
             skip_subjects,
             only_subjects,
+            model: _,
         } => {
             let has_invalid_ref = sha.trim_matches('.').is_empty()
                 || sha.chars().any(char::is_whitespace)
@@ -1425,6 +1519,20 @@ async fn submit_patch(
             };
 
             let placeholder_id = format!("{}@sashiko.local", id);
+            if let Err(e) = state
+                .db
+                .set_model_requests(
+                    std::slice::from_ref(&placeholder_id),
+                    requested_model.as_deref(),
+                )
+                .await
+            {
+                error!(
+                    "Failed to record the requested model for {}: {}",
+                    placeholder_id, e
+                );
+                return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
             // Create a placeholder record in the DB so the user can track status
             let ps_id = match state
                 .db

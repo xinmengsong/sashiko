@@ -50,6 +50,10 @@ pub struct WorkerSubprocessOverrides {
     pub skip_patch_ids: std::collections::HashSet<i64>,
     /// Set per patchset by the related pre-existing bug gate, never daemon-wide.
     pub related_preexisting: crate::related_preexisting::RelatedPreexistingMode,
+    /// Set per patchset when its submission chose a model from the allowlist,
+    /// never daemon-wide. The worker reloads the settings file, so without
+    /// this it would believe it runs on the default model.
+    pub ai_model: Option<String>,
 }
 
 #[derive(Clone)]
@@ -348,16 +352,33 @@ impl Reviewer {
             patchset.status = Some(ReviewStatus::InReview.as_str().to_string());
 
             let claimed_db = Arc::new(self.db.with_patchset_claim(patchset.id, generation));
+            let (settings, provider, worker_overrides) =
+                match self.model_for_patchset(&patchset).await {
+                    Ok(chosen) => chosen,
+                    Err(e) => {
+                        warn!(
+                            "Cannot use the model requested for patchset {}: {:#}",
+                            patchset.id, e
+                        );
+                        Self::mark_patchset_failed_unless_cancelled(
+                            &claimed_db,
+                            patchset.id,
+                            &format!("Cannot use the requested model: {e:#}"),
+                        )
+                        .await;
+                        continue;
+                    }
+                };
             let context = ReviewContext {
                 semaphore: self.semaphore.clone(),
                 llm_semaphore: self.llm_semaphore.clone(),
                 db: claimed_db.clone(),
-                settings: self.settings.clone(),
+                settings,
                 baseline_registry: self.baseline_registry.clone(),
                 quota_manager: self.quota_manager.clone(),
                 target_review_count,
-                provider: self.provider.clone(),
-                worker_overrides: self.worker_overrides.clone(),
+                provider,
+                worker_overrides,
             };
 
             let patchset_id = patchset.id;
@@ -370,6 +391,52 @@ impl Reviewer {
         }
 
         Ok(claimed_count)
+    }
+
+    /// The settings, provider and worker overrides to review `patchset` with.
+    ///
+    /// These are the daemon's own unless the submission named a model from
+    /// the allowlist (`ai.models_file`); then the review runs on that model,
+    /// through the same provider and endpoint. A name the allowlist no longer
+    /// has is an error: reviewing on a different model than the submitter
+    /// asked for would misreport what produced the findings.
+    async fn model_for_patchset(
+        &self,
+        patchset: &PatchsetRow,
+    ) -> Result<(Settings, Arc<dyn AiProvider>, WorkerSubprocessOverrides)> {
+        let default = || {
+            (
+                self.settings.clone(),
+                self.provider.clone(),
+                self.worker_overrides.clone(),
+            )
+        };
+        let Some(message_id) = patchset.message_id.as_deref() else {
+            return Ok(default());
+        };
+        let Some(name) = self.db.get_model_request(message_id).await? else {
+            return Ok(default());
+        };
+        let allowlist = crate::model_allowlist::ModelAllowlist::load_configured(
+            self.settings.ai.models_file.as_deref(),
+        )?;
+        let entry = allowlist
+            .resolve(&name)
+            .ok_or_else(|| anyhow!("model '{name}' is not in the server's allowlist"))?;
+        if entry.model == self.settings.ai.model {
+            return Ok(default());
+        }
+        info!(
+            "Patchset {} will be reviewed with requested model {} ({})",
+            patchset.id, entry.name, entry.model
+        );
+        let mut settings = self.settings.clone();
+        settings.ai.model = entry.model.clone();
+        let provider =
+            create_provider_cached(&settings.ai, Some(settings.database.url.as_str())).await?;
+        let mut worker_overrides = self.worker_overrides.clone();
+        worker_overrides.ai_model = Some(entry.model.clone());
+        Ok((settings, provider, worker_overrides))
     }
 
     /// Fails the patchset and its unfinished review rows with `reason`,
@@ -4443,6 +4510,12 @@ async fn run_review_tool_with_cmd_and_overrides(
         cmd.env("SASHIKO_CONFIG", settings_path);
     }
 
+    // After the SASHIKO_* forwarding above, so a model chosen for this
+    // patchset wins over one inherited from the daemon's environment.
+    if let Some(ref model) = worker_overrides.ai_model {
+        cmd.env("SASHIKO__AI__MODEL", model);
+    }
+
     if tracing::enabled!(tracing::Level::DEBUG) {
         cmd.arg("--debug");
     }
@@ -5989,6 +6062,112 @@ mod tests {
         let reviewer = Reviewer::new(db, settings).await;
 
         assert_eq!(reviewer.baseline_registry.mainline_ref(), "origin/main");
+        Ok(())
+    }
+
+    fn patchset_with_root(id: i64, message_id: &str) -> PatchsetRow {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "message_id": message_id,
+            "mailing_lists": [],
+            "subsystems": [],
+        }))
+        .unwrap()
+    }
+
+    /// A reviewer whose default model is `default-model` and whose allowlist
+    /// is `allowlist`. The file is returned so that it outlives the reviewer.
+    async fn reviewer_with_allowlist(
+        allowlist: &str,
+    ) -> Result<(Reviewer, tempfile::TempDir, std::path::PathBuf)> {
+        let dir = tempdir()?;
+        run_git(dir.path(), &["init", "--quiet"])?;
+        let models_file = dir.path().join("models.toml");
+        std::fs::write(&models_file, allowlist)?;
+        let mut settings = Settings::new()?;
+        settings.git.repository_path = dir.path().to_string_lossy().into_owned();
+        settings.database.url = ":memory:".to_string();
+        settings.ai.provider = "codex-cli".to_string();
+        settings.ai.model = "default-model".to_string();
+        settings.ai.models_file = Some(models_file.to_string_lossy().into_owned());
+        let db = Arc::new(Database::new(&settings.database).await?);
+        db.migrate().await?;
+        Ok((Reviewer::new(db, settings).await, dir, models_file))
+    }
+
+    const TWO_MODELS: &str = "[[models]]\nname = \"default\"\nmodel = \"default-model\"\n\
+                              [[models]]\nname = \"other\"\nmodel = \"other-model\"\n";
+
+    #[tokio::test]
+    async fn patchset_without_a_model_request_uses_the_daemon_model() -> Result<()> {
+        let (reviewer, _dir, _file) = reviewer_with_allowlist(TWO_MODELS).await?;
+        let patchset = patchset_with_root(1, "plain@example.com");
+
+        let (settings, provider, overrides) = reviewer.model_for_patchset(&patchset).await?;
+        assert_eq!(settings.ai.model, "default-model");
+        assert_eq!(provider.get_capabilities().model_name, "default-model");
+        assert_eq!(overrides.ai_model, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn patchset_with_a_model_request_is_reviewed_on_that_model() -> Result<()> {
+        let (reviewer, _dir, _file) = reviewer_with_allowlist(TWO_MODELS).await?;
+        reviewer
+            .db
+            .set_model_requests(&["<chosen@example.com>".to_string()], Some("other"))
+            .await?;
+        let patchset = patchset_with_root(1, "chosen@example.com");
+
+        let (settings, provider, overrides) = reviewer.model_for_patchset(&patchset).await?;
+        assert_eq!(settings.ai.model, "other-model");
+        assert_eq!(provider.get_capabilities().model_name, "other-model");
+        assert_eq!(overrides.ai_model.as_deref(), Some("other-model"));
+        // The daemon's own settings are untouched, so the next patchset is
+        // back on the default.
+        assert_eq!(reviewer.settings.ai.model, "default-model");
+        let (settings, _, _) = reviewer
+            .model_for_patchset(&patchset_with_root(2, "plain@example.com"))
+            .await?;
+        assert_eq!(settings.ai.model, "default-model");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn requesting_the_default_model_by_name_changes_nothing() -> Result<()> {
+        let (reviewer, _dir, _file) = reviewer_with_allowlist(TWO_MODELS).await?;
+        reviewer
+            .db
+            .set_model_requests(&["chosen@example.com".to_string()], Some("default"))
+            .await?;
+
+        let (settings, _, overrides) = reviewer
+            .model_for_patchset(&patchset_with_root(1, "chosen@example.com"))
+            .await?;
+        assert_eq!(settings.ai.model, "default-model");
+        assert_eq!(overrides.ai_model, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_model_dropped_from_the_allowlist_fails_instead_of_falling_back() -> Result<()> {
+        let (reviewer, _dir, models_file) = reviewer_with_allowlist(TWO_MODELS).await?;
+        reviewer
+            .db
+            .set_model_requests(&["chosen@example.com".to_string()], Some("other"))
+            .await?;
+        // The operator removes the model after the submission was accepted.
+        std::fs::write(
+            &models_file,
+            "[[models]]\nname = \"default\"\nmodel = \"default-model\"\n",
+        )?;
+
+        let err = reviewer
+            .model_for_patchset(&patchset_with_root(1, "chosen@example.com"))
+            .await
+            .err()
+            .expect("a removed model must not be replaced silently");
+        assert!(err.to_string().contains("'other'"), "{err:#}");
         Ok(())
     }
 

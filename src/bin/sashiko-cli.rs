@@ -122,9 +122,16 @@ enum Commands {
         /// Only review patches matching subject pattern (with wildcards, e.g. *PRODKERNEL*)
         #[arg(long, value_name = "PATTERN")]
         only_subject: Option<Vec<String>>,
+
+        /// Review with this model instead of the server's default. NAME is
+        /// one of the names `sashiko-cli models` lists.
+        #[arg(long, short = 'm', value_name = "NAME")]
+        model: Option<String>,
     },
     /// Show server status and statistics
     Status,
+    /// List the models `submit --model` accepts on this server
+    Models,
     /// List patchsets or reviews
     List {
         /// Filter query (e.g. "pending", "failed", "linux-mm")
@@ -478,6 +485,7 @@ async fn run_command(
             baseline,
             skip_subject,
             only_subject,
+            model,
         } => {
             handle_submit(
                 client,
@@ -488,11 +496,13 @@ async fn run_command(
                 baseline,
                 skip_subject,
                 only_subject,
+                model,
                 format,
             )
             .await
         }
         Commands::Status => handle_status(client, base_url, format).await,
+        Commands::Models => handle_models(client, base_url, format).await,
         Commands::List {
             filter,
             page,
@@ -945,6 +955,7 @@ async fn handle_submit(
     baseline: Option<String>,
     skip_subjects: Option<Vec<String>>,
     only_subjects: Option<Vec<String>>,
+    model: Option<String>,
     format: OutputFormat,
 ) -> Result<()> {
     let url = format!("{}/api/submit", base_url);
@@ -1009,6 +1020,7 @@ async fn handle_submit(
                 base_commit: baseline,
                 skip_subjects: skip_subjects.clone(),
                 only_subjects: only_subjects.clone(),
+                model,
             }
         }
         SubmitType::Remote => {
@@ -1019,6 +1031,7 @@ async fn handle_submit(
                 repo: repo_path,
                 skip_subjects: skip_subjects.clone(),
                 only_subjects: only_subjects.clone(),
+                model,
             }
         }
         SubmitType::Range => {
@@ -1029,9 +1042,15 @@ async fn handle_submit(
                 repo: repo_path,
                 skip_subjects: skip_subjects.clone(),
                 only_subjects: only_subjects.clone(),
+                model,
             }
         }
-        SubmitType::Thread => SubmitRequest::Thread { msgid: target },
+        SubmitType::Thread => {
+            if model.is_some() {
+                anyhow::bail!("--model is not supported with --type thread");
+            }
+            SubmitRequest::Thread { msgid: target }
+        }
     };
 
     let resp = client.post(&url).json(&payload).send().await?;
@@ -1148,6 +1167,56 @@ fn is_mbox_separator(line: &[u8]) -> bool {
 
     // 1-digit day (e.g. "From <sender> Mon Jan 1 00:00:00 2023")
     line[len - 24] == b' ' && DAYS.contains(&&line[len - 23..len - 19])
+}
+
+async fn handle_models(client: &Client, base_url: &str, format: OutputFormat) -> Result<()> {
+    let url = format!("{}/api/models", base_url);
+    let resp = client.get(&url).send().await?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        anyhow::bail!("This server does not support choosing a model.");
+    }
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        anyhow::bail!("Failed to list models ({}): {}", status, text);
+    }
+    let models: sashiko::api::ModelsResponse = resp.json().await?;
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&models)?),
+        OutputFormat::Text => {
+            print_colored(Color::Cyan, "Default model: ");
+            match &models.default_name {
+                Some(name) => println!("{} ({})", name, models.default_model),
+                None => println!("{}", models.default_model),
+            }
+            if models.models.is_empty() {
+                println!("This server does not allow choosing a model.");
+                return Ok(());
+            }
+            println!("\nAvailable with `submit --model <NAME>`:");
+            let width = models
+                .models
+                .iter()
+                .map(|m| m.name.len())
+                .max()
+                .unwrap_or(0);
+            for m in &models.models {
+                let default_mark = if models.default_name.as_deref() == Some(m.name.as_str()) {
+                    "  (default)"
+                } else {
+                    ""
+                };
+                println!(
+                    "  {:width$}  {}{}",
+                    m.name,
+                    m.description.as_deref().unwrap_or(&m.model),
+                    default_mark,
+                    width = width
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn handle_status(client: &Client, base_url: &str, format: OutputFormat) -> Result<()> {
@@ -2178,12 +2247,14 @@ async fn handle_local(
                     repo: repo_str,
                     skip_subjects: None,
                     only_subjects: None,
+                    model: None,
                 },
                 _ => SubmitRequest::Remote {
                     sha: input.clone(),
                     repo: repo_str,
                     skip_subjects: None,
                     only_subjects: None,
+                    model: None,
                 },
             };
 

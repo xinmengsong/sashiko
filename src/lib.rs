@@ -50,6 +50,7 @@ pub mod local_review;
 pub mod maintainers;
 #[cfg(feature = "server")]
 pub mod mbox;
+pub mod model_allowlist;
 #[cfg(feature = "server")]
 pub mod nntp;
 pub mod notes;

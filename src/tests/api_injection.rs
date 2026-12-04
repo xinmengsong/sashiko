@@ -922,3 +922,267 @@ async fn singleton_reply_does_not_merge_into_multipart_cover() {
         assert_eq!(standalone_after["status"], ReviewStatus::Reviewed.as_str());
     }
 }
+
+const MODELS_TOML: &str = r#"
+[[models]]
+name = "nemotron-3.5-super-vl"
+model = "nvidia/nvidia/nemotron-3.5-super-vl"
+
+[[models]]
+name = "opus-5.5"
+model = "azure/anthropic/claude-opus-5-5"
+description = "Claude Opus 5.5"
+"#;
+
+/// A server whose router and ingestion share `db`, as the daemon's do.
+struct ModelServer {
+    addr: std::net::SocketAddr,
+    events: tokio::sync::mpsc::Receiver<Event>,
+    _models_file: Option<tempfile::NamedTempFile>,
+}
+
+async fn model_server(db: std::sync::Arc<Database>, with_allowlist: bool) -> ModelServer {
+    let mut settings = Settings::new().unwrap();
+    settings.server.testing_mode = true;
+    let models_file = with_allowlist.then(|| {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), MODELS_TOML).unwrap();
+        file
+    });
+    settings.ai.models_file = models_file
+        .as_ref()
+        .map(|f| f.path().to_string_lossy().to_string());
+    let (event_tx, events) = tokio::sync::mpsc::channel(10);
+    let (fetch_tx, _fetch_rx) = tokio::sync::mpsc::channel(10);
+    let app = sashiko::server::build_router(
+        std::sync::Arc::new(settings),
+        db,
+        event_tx,
+        fetch_tx,
+        Default::default(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    ModelServer {
+        addr,
+        events,
+        _models_file: models_file,
+    }
+}
+
+async fn post_submit(
+    addr: std::net::SocketAddr,
+    raw: &str,
+    model: Option<&str>,
+) -> reqwest::Response {
+    let mut body = serde_json::json!({ "type": "inject", "raw": raw });
+    if let Some(model) = model {
+        body["model"] = serde_json::Value::String(model.to_string());
+    }
+    reqwest::Client::new()
+        .post(format!("http://{addr}/api/submit"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+}
+
+/// Runs the queued submission through the daemon's own parsing and storage.
+async fn ingest_queued(db: &Database, events: &mut tokio::sync::mpsc::Receiver<Event>) {
+    let Some(Event::RawMboxSubmitted {
+        raw,
+        submission_id,
+        source,
+        group,
+        baseline,
+        skip_subjects,
+        only_subjects,
+        submitted_at,
+    }) = events.recv().await
+    else {
+        panic!("handler must queue a raw mbox event");
+    };
+    let articles = RawMboxSubmission {
+        raw,
+        submission_id,
+        source,
+        group,
+        baseline,
+        skip_subjects,
+        only_subjects,
+        submitted_at,
+    }
+    .into_articles()
+    .unwrap();
+    let policy = sashiko::email_policy::EmailPolicyConfig::default();
+    let review_settings = Settings::new().unwrap().review;
+    for article in articles {
+        assert_eq!(
+            process_parsed_article(db, article, None, &policy, &[], &review_settings).await,
+            ProcessStatus::Ingested
+        );
+    }
+}
+
+/// The model request the reviewer would find for the one pending patchset.
+async fn pending_patchset_model(db: &Database) -> Option<String> {
+    let pending = db.get_pending_patchsets(10).await.unwrap();
+    assert_eq!(pending.len(), 1, "expected exactly one pending patchset");
+    let root = pending[0]
+        .message_id
+        .clone()
+        .expect("patchset root message");
+    db.get_model_request(&root).await.unwrap()
+}
+
+#[tokio::test]
+async fn requested_model_reaches_the_pending_patchset_with_a_cover_letter() {
+    let db = std::sync::Arc::new(test_db().await);
+    let mut server = model_server(db.clone(), true).await;
+    let raw = mbox(&singleton(
+        COVER_A,
+        PATCH_A,
+        AUTHOR,
+        "Independent patch title",
+    ));
+
+    // The name is matched ignoring case and stored as the allowlist spells it.
+    let response = post_submit(server.addr, &raw, Some("OPUS-5.5")).await;
+    assert_eq!(response.status(), 200);
+    ingest_queued(&db, &mut server.events).await;
+    assert_eq!(
+        pending_patchset_model(&db).await.as_deref(),
+        Some("opus-5.5")
+    );
+}
+
+#[tokio::test]
+async fn requested_model_reaches_the_pending_patchset_without_a_cover_letter() {
+    let db = std::sync::Arc::new(test_db().await);
+    let mut server = model_server(db.clone(), true).await;
+    let patch = message(PATCH_A, AUTHOR, "[PATCH] Lone patch", None, DIFF);
+    let raw = mbox(&[patch]);
+
+    let response = post_submit(server.addr, &raw, Some("opus-5.5")).await;
+    assert_eq!(response.status(), 200);
+    ingest_queued(&db, &mut server.events).await;
+    assert_eq!(
+        pending_patchset_model(&db).await.as_deref(),
+        Some("opus-5.5")
+    );
+}
+
+#[tokio::test]
+async fn submission_without_a_model_requests_none_and_clears_an_earlier_choice() {
+    let db = std::sync::Arc::new(test_db().await);
+    let mut server = model_server(db.clone(), true).await;
+    let raw = mbox(&singleton(
+        COVER_A,
+        PATCH_A,
+        AUTHOR,
+        "Independent patch title",
+    ));
+
+    assert_eq!(
+        post_submit(server.addr, &raw, Some("opus-5.5"))
+            .await
+            .status(),
+        200
+    );
+    ingest_queued(&db, &mut server.events).await;
+    assert_eq!(
+        pending_patchset_model(&db).await.as_deref(),
+        Some("opus-5.5")
+    );
+
+    // The same messages again, this time on the default model.
+    assert_eq!(post_submit(server.addr, &raw, None).await.status(), 200);
+    assert_eq!(db.get_model_request(COVER_A).await.unwrap(), None);
+    assert_eq!(db.get_model_request(PATCH_A).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn unknown_or_malformed_model_is_refused_before_anything_is_queued() {
+    let db = std::sync::Arc::new(test_db().await);
+    let mut server = model_server(db.clone(), true).await;
+    let raw = mbox(&singleton(
+        COVER_A,
+        PATCH_A,
+        AUTHOR,
+        "Independent patch title",
+    ));
+
+    let response = post_submit(server.addr, &raw, Some("gpt-9")).await;
+    assert_eq!(response.status(), 400);
+    let text = response.text().await.unwrap();
+    assert!(text.contains("Unknown model 'gpt-9'"), "{text}");
+    assert!(text.contains("nemotron-3.5-super-vl, opus-5.5"), "{text}");
+
+    // A provider identifier is not an allowlist name, and is not echoed back.
+    let response = post_submit(server.addr, &raw, Some("azure/anthropic/claude-opus-5-5")).await;
+    assert_eq!(response.status(), 400);
+    let text = response.text().await.unwrap();
+    assert!(text.contains("Invalid model name"), "{text}");
+    assert!(!text.contains("azure/"), "{text}");
+
+    assert!(server.events.try_recv().is_err(), "nothing may be queued");
+    assert_eq!(db.get_model_request(COVER_A).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_server_without_an_allowlist_refuses_a_model_but_accepts_plain_submissions() {
+    let db = std::sync::Arc::new(test_db().await);
+    let mut server = model_server(db.clone(), false).await;
+    let raw = mbox(&singleton(
+        COVER_A,
+        PATCH_A,
+        AUTHOR,
+        "Independent patch title",
+    ));
+
+    let response = post_submit(server.addr, &raw, Some("opus-5.5")).await;
+    assert_eq!(response.status(), 400);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("does not allow choosing a model")
+    );
+    assert!(server.events.try_recv().is_err(), "nothing may be queued");
+
+    assert_eq!(post_submit(server.addr, &raw, None).await.status(), 200);
+    ingest_queued(&db, &mut server.events).await;
+    assert_eq!(pending_patchset_model(&db).await, None);
+}
+
+#[tokio::test]
+async fn models_endpoint_lists_the_allowlist_and_the_default() {
+    let db = std::sync::Arc::new(test_db().await);
+    let server = model_server(db, true).await;
+    let listing: sashiko::api::ModelsResponse = reqwest::Client::new()
+        .get(format!("http://{}/api/models", server.addr))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let names: Vec<&str> = listing.models.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["nemotron-3.5-super-vl", "opus-5.5"]);
+    assert_eq!(
+        listing.models[1].description.as_deref(),
+        Some("Claude Opus 5.5")
+    );
+    assert!(!listing.default_model.is_empty());
+}

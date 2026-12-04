@@ -1,0 +1,19 @@
+# Models a submitter may choose for one review:
+#
+#     sashiko-cli submit --model <name> ...
+#
+# Point `models_file` in the [ai] section of Settings.toml at this file.
+# A submission that names no model is reviewed with [ai].model.
+#
+# A chosen model replaces only [ai].model: the review still goes through the
+# configured provider, endpoint and limits, so list only models that endpoint
+# serves. The file is read on each use; edits need no restart.
+
+[[models]]
+name = "small"                  # what the submitter types
+model = "provider/small-model"  # what the provider is asked for
+description = "Fast, cheap"     # optional, shown by `sashiko-cli models`
+
+[[models]]
+name = "large"
+model = "provider/large-model"

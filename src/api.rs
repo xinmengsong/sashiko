@@ -195,12 +195,20 @@ pub enum SubmitRequest {
         base_commit: Option<String>,
         skip_subjects: Option<Vec<String>>,
         only_subjects: Option<Vec<String>>,
+        /// Name of an entry in the server's model allowlist. Unset means the
+        /// server's configured default model.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     Remote {
         sha: String,
         repo: Option<String>,
         skip_subjects: Option<Vec<String>>,
         only_subjects: Option<Vec<String>>,
+        /// Name of an entry in the server's model allowlist. Unset means the
+        /// server's configured default model.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     #[serde(rename = "remote-range")]
     RemoteRange {
@@ -208,10 +216,36 @@ pub enum SubmitRequest {
         repo: Option<String>,
         skip_subjects: Option<Vec<String>>,
         only_subjects: Option<Vec<String>>,
+        /// Name of an entry in the server's model allowlist. Unset means the
+        /// server's configured default model.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     Thread {
         msgid: String,
     },
+}
+
+/// One model a submitter may name with `submit --model`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowedModelInfo {
+    /// What the submitter types.
+    pub name: String,
+    /// The provider's model identifier.
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Reply of `GET /api/models`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelsResponse {
+    /// Provider model identifier used when a submission names no model.
+    pub default_model: String,
+    /// Allowlist name of the default model, when the allowlist has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_name: Option<String>,
+    pub models: Vec<AllowedModelInfo>,
 }
 
 #[derive(Serialize, Deserialize)]

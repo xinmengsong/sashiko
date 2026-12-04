@@ -147,6 +147,7 @@ Core AI settings that apply to all providers.
 |-----|------|---------|-------------|
 | `provider` | string | -- | LLM provider: `gemini`, `claude`, `agy-cli`, `claude-cli`, `codex-cli`, `copilot-cli`, `devin-cli`, `kiro-cli`, `goose` (alias `goose-cli`), `openai`, `openai-compatible`, `ollama`, `vllm`, `bedrock`, `vertex`. `bedrock` and `vertex` need a build with `--features bedrock` / `--features vertex`; without it their `[ai.bedrock]` / `[ai.vertex]` table is rejected as an unknown field. |
 | `model` | string | -- | Model identifier (provider-specific). |
+| `models_file` | string | -- | Path of a TOML allowlist of models a submitter may choose for one review with `sashiko-cli submit --model <name>`. Each `[[models]]` entry has `name` (what the submitter types: letters, digits, `.`, `_`, `-`), `model` (the provider's identifier) and an optional `description`. A chosen model replaces only `model`; the review still uses the configured provider, endpoint and limits, so every entry must be reachable through them. Submissions that name no model use `model`. The file is read on each use, so edits need no restart. Unset means no submission may choose a model. See `docs/examples/models.example.toml`. |
 | `max_input_tokens` | integer | `150000` | Maximum input tokens per request. |
 | `max_interactions` | integer | `100` | Maximum tool-call rounds per review turn. |
 | `temperature` | float | `1.0` | Sampling temperature. |

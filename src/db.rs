@@ -3726,6 +3726,19 @@ impl Database {
         )
         .await?;
 
+        // Not a numbered migration: this table belongs to the per-submission
+        // model selection, which upstream does not have, so it must not take
+        // a schema version an upstream migration will later claim.
+        self.execute(
+            "CREATE TABLE IF NOT EXISTS model_requests (
+                 message_id TEXT PRIMARY KEY,
+                 model TEXT NOT NULL,
+                 created_at INTEGER NOT NULL
+             )",
+            (),
+        )
+        .await?;
+
         debug!("Database schema is up to date at version 23.");
 
         Ok(())
@@ -15933,6 +15946,67 @@ impl Database {
         // Even if the user requested a specific patch, we increment the set's target count
         // to allow the reviewer service to proceed.
         self.rerun_patchset(patchset_id).await
+    }
+
+    fn normalize_model_request_id(message_id: &str) -> &str {
+        message_id.trim().trim_matches(['<', '>'])
+    }
+
+    /// Records which allowlisted model the submission that carried these
+    /// message IDs asked for, or forgets an earlier choice when `model` is
+    /// `None`. Written before the messages are ingested, so that the request
+    /// is in place by the time a patchset built from them can be claimed.
+    pub async fn set_model_requests(
+        &self,
+        message_ids: &[String],
+        model: Option<&str>,
+    ) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        for message_id in message_ids {
+            let id = Self::normalize_model_request_id(message_id);
+            if id.is_empty() {
+                continue;
+            }
+            match model {
+                Some(model) => {
+                    self.execute(
+                        "INSERT INTO model_requests (message_id, model, created_at) VALUES (?, ?, ?)
+                         ON CONFLICT(message_id) DO UPDATE SET model = excluded.model, created_at = excluded.created_at",
+                        libsql::params![id, model, now],
+                    )
+                    .await?;
+                }
+                None => {
+                    self.execute(
+                        "DELETE FROM model_requests WHERE message_id = ?",
+                        libsql::params![id],
+                    )
+                    .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The allowlist name requested for the patchset whose root message is
+    /// `message_id`, if its submission chose a model.
+    pub async fn get_model_request(&self, message_id: &str) -> Result<Option<String>> {
+        let id = Self::normalize_model_request_id(message_id);
+        if id.is_empty() {
+            return Ok(None);
+        }
+        let mut rows = self
+            .read_conn()
+            .query(
+                "SELECT model FROM model_requests WHERE message_id = ?",
+                libsql::params![id],
+            )
+            .await?;
+        let model = match rows.next().await? {
+            Some(row) => Some(row.get(0)?),
+            None => None,
+        };
+        Ok(model)
     }
 
     pub async fn has_patchset_by_msgid(&self, msgid: &str) -> Result<bool> {
