@@ -59,6 +59,15 @@ pub use stats_queries::{
     canonical_labels_json, decode_labels_json,
 };
 
+/// SQL condition, over a `patchsets` row aliased `p`, that holds for a
+/// comparison review: its cover letter or one of its patches is
+/// a copy recorded in `comparison_reviews`.
+const COMPARISON_PATCHSET_SQL: &str = "(EXISTS (SELECT 1 FROM comparison_reviews sr
+              WHERE sr.comparison_message_id = p.cover_letter_message_id)
+     OR EXISTS (SELECT 1 FROM patches sp
+                JOIN comparison_reviews sr ON sr.comparison_message_id = sp.message_id
+                WHERE sp.patchset_id = p.id))";
+
 /// The SQL form of [`Database::is_closed_to_new_parts`], for the statements
 /// that have to ask the question of a row they are updating. The two must
 /// answer alike, which a test below checks.
@@ -3735,6 +3744,26 @@ impl Database {
                  model TEXT NOT NULL,
                  created_at INTEGER NOT NULL
              )",
+            (),
+        )
+        .await?;
+
+        // Not a numbered migration either, for the same reason: comparison
+        // reviews are not in upstream. One row per message of a
+        // comparison copy, naming the message it was copied from.
+        self.execute(
+            "CREATE TABLE IF NOT EXISTS comparison_reviews (
+                 comparison_message_id TEXT PRIMARY KEY,
+                 main_message_id TEXT NOT NULL,
+                 model TEXT NOT NULL,
+                 created_at INTEGER NOT NULL
+             )",
+            (),
+        )
+        .await?;
+        self.execute(
+            "CREATE INDEX IF NOT EXISTS idx_comparison_reviews_main
+             ON comparison_reviews(main_message_id)",
             (),
         )
         .await?;
@@ -11075,6 +11104,12 @@ impl Database {
         // Always exclude placeholders
         conditions.push("subject != '(placeholder)'".to_string());
 
+        // A comparison review is shown on the page of the patchset it is
+        // compared with, never as a patchset of its own.
+        if target == "patchset" {
+            conditions.push(format!("NOT {COMPARISON_PATCHSET_SQL}"));
+        }
+
         if let Some(list) = mailing_list
             && !list.is_empty()
         {
@@ -15120,6 +15155,12 @@ impl Database {
             {
                 continue;
             }
+            // A comparison review duplicates the posting it is compared with. As a
+            // candidate it would tie with that posting and leave the next
+            // version linked to neither.
+            if self.is_comparison_patchset(cand.id).await? {
+                continue;
+            }
             out.push(cand);
         }
         Ok(out)
@@ -16007,6 +16048,94 @@ impl Database {
             None => None,
         };
         Ok(model)
+    }
+
+    /// Records that each `(comparison, main)` pair is a message of a comparison
+    /// review and the message it was copied from, reviewed on allowlist
+    /// model `model`. Written before the copies are ingested.
+    pub async fn set_comparison_links(
+        &self,
+        pairs: &[(String, String)],
+        model: &str,
+    ) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        for (comparison, main) in pairs {
+            let comparison = Self::normalize_model_request_id(comparison);
+            let main = Self::normalize_model_request_id(main);
+            if comparison.is_empty() || main.is_empty() {
+                continue;
+            }
+            self.execute(
+                "INSERT INTO comparison_reviews (comparison_message_id, main_message_id, model, created_at)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT(comparison_message_id) DO UPDATE SET
+                     main_message_id = excluded.main_message_id,
+                     model = excluded.model,
+                     created_at = excluded.created_at",
+                libsql::params![comparison, main, model, now],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// If `message_id` belongs to a comparison review: the message it was
+    /// copied from and the allowlist name of the comparison model.
+    pub async fn get_comparison_origin(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<(String, String)>> {
+        let id = Self::normalize_model_request_id(message_id);
+        if id.is_empty() {
+            return Ok(None);
+        }
+        let mut rows = self
+            .read_conn()
+            .query(
+                "SELECT main_message_id, model FROM comparison_reviews WHERE comparison_message_id = ?",
+                libsql::params![id],
+            )
+            .await?;
+        Ok(match rows.next().await? {
+            Some(row) => Some((row.get(0)?, row.get(1)?)),
+            None => None,
+        })
+    }
+
+    /// If `message_id` was copied for a comparison review: the newest copy
+    /// and the allowlist name of the comparison model.
+    pub async fn get_comparison_copy(&self, message_id: &str) -> Result<Option<(String, String)>> {
+        let id = Self::normalize_model_request_id(message_id);
+        if id.is_empty() {
+            return Ok(None);
+        }
+        let mut rows = self
+            .read_conn()
+            .query(
+                "SELECT comparison_message_id, model FROM comparison_reviews
+                 WHERE main_message_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                libsql::params![id],
+            )
+            .await?;
+        Ok(match rows.next().await? {
+            Some(row) => Some((row.get(0)?, row.get(1)?)),
+            None => None,
+        })
+    }
+
+    /// Whether patchset `patchset_id` is a comparison review.
+    pub async fn is_comparison_patchset(&self, patchset_id: i64) -> Result<bool> {
+        let mut rows = self
+            .read_conn()
+            .query(
+                &format!("SELECT {COMPARISON_PATCHSET_SQL} FROM patchsets p WHERE p.id = ?"),
+                libsql::params![patchset_id],
+            )
+            .await?;
+        Ok(match rows.next().await? {
+            Some(row) => row.get::<i64>(0)? != 0,
+            None => false,
+        })
     }
 
     pub async fn has_patchset_by_msgid(&self, msgid: &str) -> Result<bool> {
@@ -35129,6 +35258,70 @@ mod tests {
         let m2 = ingest_single(&db, author, d0 + 2 * DAY, "m2@k.org", merge).await;
         assert_not_linked(&db, m1).await;
         assert_not_linked(&db, m2).await;
+    }
+
+    /// A comparison review duplicates the posting it is compared with:
+    /// same author, subject and date. The next version must link to the
+    /// main posting and never to the copy, which is also left out of
+    /// patchset listings.
+    #[tokio::test]
+    async fn test_comparison_patchset_is_hidden_and_never_a_predecessor() {
+        let db = setup_db().await;
+        let author = "Dev <dev@example.org>";
+        let subj = |tag: &str| format!("[{tag}] vfio: release the region on error");
+        let d0 = 1_790_000_000;
+        let v1 = ingest_single(&db, author, d0, "v1@x", &subj("PATCH")).await;
+        let v1_comparison = ingest_single(&db, author, d0, "comparison.v1@x", &subj("PATCH")).await;
+        assert_ne!(v1, v1_comparison);
+
+        // Until the copy is recorded as one, it is an ordinary patchset.
+        assert!(!db.is_comparison_patchset(v1_comparison).await.unwrap());
+        assert_eq!(db.count_patchsets(None, None).await.unwrap(), 2);
+
+        db.set_comparison_links(
+            &[("<comparison.v1@x>".to_string(), "v1@x".to_string())],
+            "nemotron",
+        )
+        .await
+        .unwrap();
+        assert!(db.is_comparison_patchset(v1_comparison).await.unwrap());
+        assert!(!db.is_comparison_patchset(v1).await.unwrap());
+        assert_eq!(
+            db.get_comparison_copy("<v1@x>").await.unwrap(),
+            Some(("comparison.v1@x".to_string(), "nemotron".to_string()))
+        );
+        assert_eq!(
+            db.get_comparison_origin("comparison.v1@x").await.unwrap(),
+            Some(("v1@x".to_string(), "nemotron".to_string()))
+        );
+        assert_eq!(
+            db.get_comparison_copy("comparison.v1@x").await.unwrap(),
+            None
+        );
+        assert_eq!(db.get_comparison_origin("v1@x").await.unwrap(), None);
+
+        assert_eq!(db.count_patchsets(None, None).await.unwrap(), 1);
+        let listed: Vec<i64> = db
+            .get_patchsets(10, 0, None, None)
+            .await
+            .unwrap()
+            .iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(listed, [v1]);
+
+        // v2 and its own copy both descend from the main v1.
+        let v2 = ingest_single(&db, author, d0 + DAY, "v2@x", &subj("PATCH v2")).await;
+        db.set_comparison_links(
+            &[("comparison.v2@x".to_string(), "v2@x".to_string())],
+            "nemotron",
+        )
+        .await
+        .unwrap();
+        let v2_comparison =
+            ingest_single(&db, author, d0 + DAY, "comparison.v2@x", &subj("PATCH v2")).await;
+        assert_linked(&db, v2, v1, "subject_author").await;
+        assert_linked(&db, v2_comparison, v1, "subject_author").await;
     }
 
     /// A tag that goes backwards is not followed by the subject signal,

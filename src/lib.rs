@@ -27,6 +27,7 @@ pub mod benchmark;
 #[cfg(feature = "server")]
 pub mod bug_markdown;
 pub mod bugs_access;
+pub mod comparison_review;
 #[cfg(feature = "server")]
 pub mod compression;
 pub mod db;

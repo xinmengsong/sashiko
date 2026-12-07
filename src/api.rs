@@ -245,6 +245,10 @@ pub struct ModelsResponse {
     /// Allowlist name of the default model, when the allowlist has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_name: Option<String>,
+    /// Allowlist name of the model that also reviews, for comparison, every
+    /// mbox submission that names no model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison_name: Option<String>,
     pub models: Vec<AllowedModelInfo>,
 }
 

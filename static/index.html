@@ -354,6 +354,15 @@
         .review-meta-label { font-weight: 600; }
         .review-meta-sep { grid-column: 1 / -1; border-top: 1px solid var(--border-light); margin: 4px 0; }
 
+        /* Comparison review shown under the main review of a patch */
+        .comparison-review { border: 1px dashed var(--border); border-radius: 4px; padding: 8px 10px; margin: 0 0 10px; }
+        .comparison-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: 0.9em; }
+        .comparison-badge {
+            display: inline-block; padding: 0 8px; border-radius: 10px; border: 1px solid var(--lineage-border);
+            background: var(--lineage-bg); color: var(--lineage-text); font-size: 0.85em; line-height: 1.7; white-space: nowrap;
+        }
+        .comparison-main-label { margin: 0 0 6px; }
+
         /* Collapsible & Code/Log blocks */
         .toggle-btn { cursor: pointer; color: var(--text-muted); font-weight: 600; font-size: 0.9em; background: none; border: none; padding: 0; font-family: inherit; }
         .toggle-btn:hover { color: var(--link); }
@@ -2469,6 +2478,25 @@
             state.patchsetLimit = data.limit || limit;
             state.patchsetTotalPages = data.total_patches_in_db > 0 ? Math.ceil(data.total_patches_in_db / state.patchsetLimit) : 1;
 
+            // A comparison review is a patchset of its own, reviewed
+            // by a second model. Its reviews are shown under the main review
+            // of the patch with the same part number.
+            let comparison = null;
+            if (data.comparison && data.comparison.message_id) {
+                try {
+                    const sres = await fetch(`/api/patchset?id=${encodeURIComponent(data.comparison.message_id)}&page=${page}&limit=${limit}`);
+                    if (sres.ok) comparison = await sres.json();
+                } catch (e) {}
+            }
+            const comparisonLabel = data.comparison ? (data.comparison.description || data.comparison.model || 'comparison model') : '';
+            const comparisonByPart = new Map();
+            if (comparison && Array.isArray(comparison.patches)) {
+                comparison.patches.forEach(sp => {
+                    const reviews = (comparison.reviews || []).filter(r => r.patch_id === sp.id);
+                    comparisonByPart.set(Number(sp.part_index), { patch: sp, reviews });
+                });
+            }
+
             const date = formatDate(data.date, true);
             const patchMap = new Map();
             if (data.patches) data.patches.forEach(p => patchMap.set(p.id, p));
@@ -2550,7 +2578,9 @@
                 .sort((a, b) => (patchMap.get(a)?.part_index || 0) - (patchMap.get(b)?.part_index || 0));
 
             const showSummaryTable = sortedPatchIds.length > 1;
-            let summaryHtml = showSummaryTable ? '<table style="margin-bottom: 20px;"><thead><tr><th>Patch</th><th>Potential Regressions</th></tr></thead><tbody>' : '';
+            let summaryHtml = showSummaryTable
+                ? `<table style="margin-bottom: 20px;"><thead><tr><th>Patch</th><th>Potential Regressions</th>${data.comparison ? `<th>Comparison: ${escapeHtml(comparisonLabel)}</th>` : ''}</tr></thead><tbody>`
+                : '';
 
             sortedPatchIds.forEach(pid => {
                 const patch = patchMap.get(pid);
@@ -2603,14 +2633,34 @@
                 else if (reviews && reviews.length > 0 && reviews.every(r => r.status === 'Skipped')) listHtml = `<p class="status-placeholder">${escapeHtml(reviews[0].result || 'Skipped.')}</p>`;
                 else listHtml = renderReviewList(reviews, emailHtml, patch ? patch.status : null);
 
-                reviewsHtml += `<div id="patch-${pid}" ${patch ? `data-part="${patch.part_index}"` : ''} style="margin-top:12px;"><h3 style="display:flex; justify-content:space-between;"><span>${header}</span></h3>${statusHtml}${listHtml}</div>`;
+                // The comparison review of this patch, closed until asked for.
+                let comparisonHtml = '';
+                let comparisonSummary = '';
+                let mainLabelHtml = '';
+                if (data.comparison && patch) {
+                    const sh = comparisonByPart.get(Number(patch.part_index));
+                    comparisonSummary = !comparison
+                        ? '<span style="color:var(--text-dim)">Not available yet</span>'
+                        : sh ? computeReviewSummaryStatus(sh.reviews, sh.patch)
+                        : '<span style="color:var(--text-dim)">No reviews</span>';
+                    const comparisonId = 'comparison-' + Math.random().toString(36).substr(2, 9);
+                    const comparisonBody = sh
+                        ? ((sh.patch.status === 'error' || sh.patch.status === 'failed')
+                            ? `<div class="error-banner error-banner-pre"><strong>Patch Application Failed:</strong>\n${escapeHtml(sh.patch.apply_error || 'Unknown error')}</div>`
+                            : renderReviewList(sh.reviews, '', sh.patch.status))
+                        : '<p class="status-placeholder">No comparison review yet.</p>';
+                    mainLabelHtml = `<div class="comparison-main-label"><span class="comparison-badge">Main review &middot; ${escapeHtml(data.model_name || 'default model')}</span></div>`;
+                    comparisonHtml = `<div class="comparison-review"><div class="comparison-head"><span class="comparison-badge">Comparison &middot; ${escapeHtml(comparisonLabel)}</span><span>${comparisonSummary}</span><button class="toggle-btn" onclick="toggleCollapsible('${comparisonId}', this)">▶ Show comparison review</button></div><div id="${comparisonId}" class="collapsible">${comparisonBody}</div></div>`;
+                }
+
+                reviewsHtml += `<div id="patch-${pid}" ${patch ? `data-part="${patch.part_index}"` : ''} style="margin-top:12px;"><h3 style="display:flex; justify-content:space-between;"><span>${header}</span></h3>${statusHtml}${mainLabelHtml}${listHtml}${comparisonHtml}</div>`;
 
                 if (showSummaryTable) {
                     const summaryStatus = computeReviewSummaryStatus(reviews, patch);
                     const patchLabel = patch ? `Patch ${patch.part_index}` : `Patch ${pid}`;
                     const patchSubject = patch ? escapeHtml(patch.subject || '(no subject)') : '';
                     const numericPid = Number(pid);
-                    summaryHtml += `<tr onclick="if (!event.target.closest('a[href]')) handlePatchSummaryClick(event, ${numericPid})" style="cursor:pointer"><td><a href="${escapeHtml(patchHash)}" class="row-link" onclick="handlePatchSummaryClick(event, ${numericPid})"><strong>${patchLabel}</strong>: ${patchSubject}</a>${lineageBadge}</td><td>${summaryStatus}</td></tr>`;
+                    summaryHtml += `<tr onclick="if (!event.target.closest('a[href]')) handlePatchSummaryClick(event, ${numericPid})" style="cursor:pointer"><td><a href="${escapeHtml(patchHash)}" class="row-link" onclick="handlePatchSummaryClick(event, ${numericPid})"><strong>${patchLabel}</strong>: ${patchSubject}</a>${lineageBadge}</td><td>${summaryStatus}</td>${data.comparison ? `<td>${comparisonSummary}</td>` : ''}</tr>`;
                 }
             });
 
@@ -2638,6 +2688,14 @@
             const mailingListsHtml = mailingLists?.length > 0 ? mailingLists.map(s => `<span class="tag">${escapeHtml(s)}</span>`).join('') : '-';
             const failureTitle = data.reviews?.length > 0 ? 'Review Failed' : 'Ingestion Failed';
             const failureHtml = data.failed_reason ? `<div class="section error-banner" style="margin-bottom:16px;"><h3 style="margin-top:0; color:var(--error-title);">${failureTitle}</h3><div>${escapeHtml(data.failed_reason)}</div></div>` : '';
+
+            let comparisonRowHtml = '';
+            if (data.comparison && data.comparison.message_id) {
+                const comparisonStatus = comparison ? (comparison.status || 'Pending') : 'Not available yet';
+                comparisonRowHtml = `<div class="kv"><div class="label">Comparison:</div><div>${escapeHtml(comparisonLabel)} <span class="status-badge status-${escapeHtml(comparisonStatus.replace(/ /g, ''))}">${escapeHtml(comparisonStatus)}</span> <a href="#/patchset/${encodeURIComponent(data.comparison.message_id)}" style="font-size:0.9em;">open on its own page</a></div></div>`;
+            } else if (data.comparison_of && data.comparison_of.message_id) {
+                comparisonRowHtml = `<div class="kv"><div class="label">Comparison:</div><div>This is the comparison review (${escapeHtml(data.comparison_of.description || data.comparison_of.model || '')}) of <a href="#/patchset/${encodeURIComponent(data.comparison_of.message_id)}">the main submission</a>.</div></div>`;
+            }
 
             const modelName = data.model_name || '-';
             const providerModel = data.provider ? `${data.provider}/${modelName}` : modelName;
@@ -2761,6 +2819,7 @@
                     <div class="kv"><div class="label">Patches:</div><div>${data.received_parts || 0} / ${data.total_parts || 0}</div></div>
                     ${versionsRowHtml}
                     <div class="kv"><div class="label">Model:</div><div>${escapeHtml(providerModel)}</div></div>
+                    ${comparisonRowHtml}
                     <div class="kv"><div class="label">Sashiko ver.:</div><div>${escapeHtml(promptsHash)}</div></div>
                 </div>
                 ${typeof data.mr_url === 'string' && /^https?:\/\//i.test(data.mr_url.trim()) ? `<div class="section"><h2>Merge Request</h2><div style="padding: 12px; background: var(--card-bg); border-radius: 6px; border: 1px solid var(--border);"><a href="${escapeHtml(data.mr_url.trim())}" target="_blank" rel="noopener noreferrer" style="color: var(--link); text-decoration: none; font-weight: 500;">${escapeHtml(data.mr_url.trim())} ↗</a></div></div>` : ''}

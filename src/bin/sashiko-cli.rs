@@ -1189,6 +1189,11 @@ async fn handle_models(client: &Client, base_url: &str, format: OutputFormat) ->
                 Some(name) => println!("{} ({})", name, models.default_model),
                 None => println!("{}", models.default_model),
             }
+            if let Some(comparison) = &models.comparison_name {
+                println!(
+                    "Comparison model: {comparison} (also reviews every mbox submitted without --model)"
+                );
+            }
             if models.models.is_empty() {
                 println!("This server does not allow choosing a model.");
                 return Ok(());

@@ -87,6 +87,12 @@ List the models `submit --model` accepts on this server, and the default a
 submission gets when it names none. The list is the server's allowlist
 (`ai.models_file`).
 
+If the server runs comparison reviews (`ai.comparison_model`), the listing also
+names the comparison model. An mbox submitted without `--model` is then
+reviewed on the default model and, as a hidden copy, on the comparison model;
+the patchset page shows the second review under the first. Passing `--model`
+turns the comparison off for that submission.
+
 ```
 sashiko-cli models
 ```

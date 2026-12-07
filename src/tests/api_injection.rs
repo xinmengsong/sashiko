@@ -942,8 +942,18 @@ struct ModelServer {
 }
 
 async fn model_server(db: std::sync::Arc<Database>, with_allowlist: bool) -> ModelServer {
+    model_server_with_comparison(db, with_allowlist, None).await
+}
+
+/// Like [`model_server`], with `ai.comparison_model` set to `comparison`.
+async fn model_server_with_comparison(
+    db: std::sync::Arc<Database>,
+    with_allowlist: bool,
+    comparison: Option<&str>,
+) -> ModelServer {
     let mut settings = Settings::new().unwrap();
     settings.server.testing_mode = true;
+    settings.ai.comparison_model = comparison.map(str::to_string);
     let models_file = with_allowlist.then(|| {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), MODELS_TOML).unwrap();
@@ -1185,4 +1195,160 @@ async fn models_endpoint_lists_the_allowlist_and_the_default() {
         Some("Claude Opus 5.5")
     );
     assert!(!listing.default_model.is_empty());
+}
+
+/// Ingests every submission the handler has queued and returns how many.
+async fn ingest_all_queued(
+    db: &Database,
+    events: &mut tokio::sync::mpsc::Receiver<Event>,
+) -> usize {
+    let mut count = 0;
+    // The handler has answered, so everything it queues is already queued.
+    while !events.is_empty() {
+        ingest_queued(db, events).await;
+        count += 1;
+    }
+    count
+}
+
+async fn patchset_json(addr: std::net::SocketAddr, id: &str) -> serde_json::Value {
+    reqwest::Client::new()
+        .get(format!("http://{addr}/api/patchset"))
+        .query(&[("id", id)])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn submission_without_a_model_is_also_queued_for_the_comparison_model() {
+    let db = std::sync::Arc::new(test_db().await);
+    let mut server =
+        model_server_with_comparison(db.clone(), true, Some("Nemotron-3.5-Super-VL")).await;
+    let raw = mbox(&singleton(
+        COVER_A,
+        PATCH_A,
+        AUTHOR,
+        "Independent patch title",
+    ));
+
+    assert_eq!(post_submit(server.addr, &raw, None).await.status(), 200);
+    assert_eq!(ingest_all_queued(&db, &mut server.events).await, 2);
+
+    // Two patchsets wait for review: the submission on the default model
+    // and its copy on the comparison model.
+    let pending = db.get_pending_patchsets(10).await.unwrap();
+    assert_eq!(pending.len(), 2);
+    let main = db
+        .find_patchset_id_by_msgid(COVER_A)
+        .await
+        .unwrap()
+        .unwrap();
+    let comparison_cover = format!("comparison.{COVER_A}");
+    let comparison = db
+        .find_patchset_id_by_msgid(&comparison_cover)
+        .await
+        .unwrap()
+        .expect("the copy is a patchset of its own");
+    assert_ne!(main, comparison);
+    assert!(db.is_comparison_patchset(comparison).await.unwrap());
+    assert!(!db.is_comparison_patchset(main).await.unwrap());
+    assert_eq!(db.get_model_request(COVER_A).await.unwrap(), None);
+    assert_eq!(
+        db.get_model_request(&comparison_cover)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("nemotron-3.5-super-vl")
+    );
+    assert_eq!(
+        db.get_model_request(&format!("comparison.{PATCH_A}"))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("nemotron-3.5-super-vl")
+    );
+
+    // Only the submission itself is listed.
+    assert_eq!(db.count_patchsets(None, None).await.unwrap(), 1);
+    let listed = db.get_patchsets(10, 0, None, None).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, main);
+
+    // Each page names the other.
+    let main_page = patchset_json(server.addr, COVER_A).await;
+    assert_eq!(main_page["comparison"]["message_id"], comparison_cover);
+    assert_eq!(main_page["comparison"]["model"], "nemotron-3.5-super-vl");
+    assert!(main_page.get("comparison_of").is_none());
+    let comparison_page = patchset_json(server.addr, &comparison_cover).await;
+    assert_eq!(comparison_page["comparison_of"]["message_id"], COVER_A);
+    assert!(comparison_page.get("comparison").is_none());
+    assert_eq!(comparison_page["patches"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn submission_that_names_a_model_gets_no_comparison_review() {
+    let db = std::sync::Arc::new(test_db().await);
+    let mut server =
+        model_server_with_comparison(db.clone(), true, Some("nemotron-3.5-super-vl")).await;
+    let raw = mbox(&singleton(
+        COVER_A,
+        PATCH_A,
+        AUTHOR,
+        "Independent patch title",
+    ));
+
+    assert_eq!(
+        post_submit(server.addr, &raw, Some("opus-5.5"))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(ingest_all_queued(&db, &mut server.events).await, 1);
+    assert_eq!(db.get_pending_patchsets(10).await.unwrap().len(), 1);
+    assert_eq!(db.get_comparison_copy(COVER_A).await.unwrap(), None);
+    let page = patchset_json(server.addr, COVER_A).await;
+    assert!(page.get("comparison").is_none());
+}
+
+#[tokio::test]
+async fn no_comparison_review_without_a_comparison_model_or_with_an_unknown_one() {
+    for comparison in [None, Some("not-on-the-list")] {
+        let db = std::sync::Arc::new(test_db().await);
+        let mut server = model_server_with_comparison(db.clone(), true, comparison).await;
+        let raw = mbox(&singleton(
+            COVER_A,
+            PATCH_A,
+            AUTHOR,
+            "Independent patch title",
+        ));
+        assert_eq!(post_submit(server.addr, &raw, None).await.status(), 200);
+        assert_eq!(ingest_all_queued(&db, &mut server.events).await, 1);
+        assert_eq!(db.get_comparison_copy(COVER_A).await.unwrap(), None);
+    }
+}
+
+#[tokio::test]
+async fn models_endpoint_names_the_comparison_model() {
+    let db = std::sync::Arc::new(test_db().await);
+    let server = model_server_with_comparison(db, true, Some("nemotron-3.5-super-vl")).await;
+    let listing: sashiko::api::ModelsResponse = reqwest::Client::new()
+        .get(format!("http://{}/api/models", server.addr))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        listing.comparison_name.as_deref(),
+        Some("nemotron-3.5-super-vl")
+    );
 }

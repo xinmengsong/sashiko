@@ -1284,6 +1284,51 @@ fn resolve_requested_model(
     }
 }
 
+/// The copy of an mbox submission that the comparison model reviews.
+struct ComparisonSubmission {
+    raw: String,
+    /// `(copy, original)` Message-ID of every message in the mbox.
+    pairs: Vec<(String, String)>,
+    /// Allowlist name of the comparison model.
+    model: String,
+}
+
+/// Plans the comparison review of the mbox `raw`, whose messages carry
+/// `message_ids`, or `None` when the server runs none or the mbox cannot be
+/// copied.
+fn plan_comparison_submission(
+    ai: &crate::settings::AiSettings,
+    raw: &str,
+    message_ids: &[String],
+) -> Option<ComparisonSubmission> {
+    let model = match crate::comparison_review::configured_comparison_model(ai) {
+        Ok(model) => model?,
+        Err(e) => {
+            warn!("Comparison reviews are off: {e:#}");
+            return None;
+        }
+    };
+    let Some(comparison_raw) = crate::comparison_review::comparison_mbox(raw, message_ids) else {
+        warn!("Not queueing a comparison review: the mbox Message-IDs could not be copied");
+        return None;
+    };
+    let pairs = message_ids
+        .iter()
+        .filter(|id| !id.trim().trim_matches(['<', '>']).is_empty())
+        .map(|id| {
+            (
+                crate::comparison_review::comparison_message_id(id),
+                id.clone(),
+            )
+        })
+        .collect();
+    Some(ComparisonSubmission {
+        raw: comparison_raw,
+        pairs,
+        model,
+    })
+}
+
 /// Lists the models a submission may name, and the default it gets otherwise.
 async fn list_models(
     State(state): State<Arc<AppState>>,
@@ -1295,9 +1340,15 @@ async fn list_models(
                 error!("Cannot load the model allowlist: {e:#}");
                 StatusCode::INTERNAL_SERVER_ERROR
             })?;
+    let comparison_name =
+        crate::comparison_review::configured_comparison_model(ai).unwrap_or_else(|e| {
+            warn!("Comparison reviews are off: {e:#}");
+            None
+        });
     Ok(Json(ModelsResponse {
         default_model: ai.model.clone(),
         default_name: allowlist.name_of_model(&ai.model).map(str::to_string),
+        comparison_name,
         models: allowlist.models,
     }))
 }
@@ -1403,20 +1454,71 @@ async fn submit_patch(
                 .map(|d| d.as_secs() as i64)
                 .ok();
 
+            // A submission that names no model is also reviewed on the
+            // comparison model, as a copy with its own Message-IDs. Built
+            // before `raw` is handed to the queue; queued after it.
+            let comparison = if requested_model.is_none() {
+                plan_comparison_submission(&state.settings.ai, &raw, &request_ids[1..])
+            } else {
+                None
+            };
+
             let event = Event::RawMboxSubmitted {
                 raw,
                 submission_id: id.clone(),
                 source: MessageSource::ApiInject,
                 group: "api-submit".to_string(),
-                baseline: base_commit,
-                skip_subjects,
-                only_subjects,
+                baseline: base_commit.clone(),
+                skip_subjects: skip_subjects.clone(),
+                only_subjects: only_subjects.clone(),
                 submitted_at,
             };
 
             if let Err(e) = state.sender.send(event).await {
                 error!("Failed to send raw mbox to queue: {}", e);
                 return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
+
+            // The comparison review is extra: a failure here is logged and
+            // the submission itself still stands.
+            if let Some(comparison) = comparison {
+                let comparison_id = generate_synthetic_id("inject");
+                let mut pairs = comparison.pairs;
+                pairs.push((comparison_id.clone(), id.clone()));
+                let comparison_ids: Vec<String> = pairs.iter().map(|(s, _)| s.clone()).collect();
+                let recorded = async {
+                    state
+                        .db
+                        .set_comparison_links(&pairs, &comparison.model)
+                        .await?;
+                    state
+                        .db
+                        .set_model_requests(&comparison_ids, Some(&comparison.model))
+                        .await
+                }
+                .await;
+                match recorded {
+                    Err(e) => error!("Failed to record the comparison review for {}: {}", id, e),
+                    Ok(()) => {
+                        info!(
+                            "Queueing comparison review {} of {} on model {}",
+                            comparison_id, id, comparison.model
+                        );
+                        let event = Event::RawMboxSubmitted {
+                            raw: comparison.raw,
+                            submission_id: comparison_id,
+                            source: MessageSource::ApiInject,
+                            group: "api-submit".to_string(),
+                            baseline: base_commit,
+                            skip_subjects,
+                            only_subjects,
+                            submitted_at,
+                        };
+                        if let Err(e) = state.sender.send(event).await {
+                            error!("Failed to queue the comparison review for {}: {}", id, e);
+                        }
+                    }
+                }
             }
 
             Ok(Json(SubmitResponse {
@@ -2131,6 +2233,7 @@ async fn get_patchset(
             )
             .await?;
             redact_embedded_bugs(&state, &principal, &mut details).await?;
+            attach_comparison_links(&state, &mut details).await;
             Ok(Json(details))
         }
         Ok(None) => {
@@ -2141,6 +2244,52 @@ async fn get_patchset(
             error!("Database error: {}", e);
             Err(StatusCode::INTERNAL_SERVER_ERROR)
         }
+    }
+}
+
+/// Tells the page about a patchset's comparison review: `comparison` on the
+/// patchset that has one, `comparison_of` on the comparison review itself.
+/// Each names the other patchset's message ID and the comparison model.
+async fn attach_comparison_links(state: &Arc<AppState>, details: &mut serde_json::Value) {
+    let Some(message_id) = details
+        .get("message_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+    else {
+        return;
+    };
+    let describe = |name: &str| {
+        crate::model_allowlist::ModelAllowlist::load_configured(
+            state.settings.ai.models_file.as_deref(),
+        )
+        .ok()
+        .and_then(|list| {
+            list.resolve(name)
+                .map(|m| m.description.clone().unwrap_or_else(|| m.name.clone()))
+        })
+        .unwrap_or_else(|| name.to_string())
+    };
+    match state.db.get_comparison_copy(&message_id).await {
+        Ok(Some((comparison_id, model))) => {
+            details["comparison"] = serde_json::json!({
+                "message_id": comparison_id,
+                "model": model,
+                "description": describe(&model),
+            });
+        }
+        Ok(None) => {}
+        Err(e) => warn!("Failed to look up the comparison review of {message_id}: {e}"),
+    }
+    match state.db.get_comparison_origin(&message_id).await {
+        Ok(Some((main_id, model))) => {
+            details["comparison_of"] = serde_json::json!({
+                "message_id": main_id,
+                "model": model,
+                "description": describe(&model),
+            });
+        }
+        Ok(None) => {}
+        Err(e) => warn!("Failed to look up the origin of comparison review {message_id}: {e}"),
     }
 }
 
@@ -2248,6 +2397,7 @@ async fn get_patchset_summary(
             )
             .await?;
             redact_embedded_bugs(&state, &principal, &mut details).await?;
+            attach_comparison_links(&state, &mut details).await;
             Ok(Json(details))
         }
         Ok(None) => {

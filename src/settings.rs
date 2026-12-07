@@ -815,6 +815,11 @@ pub struct AiSettings {
     /// `model_allowlist`. Unset means no submission may choose a model.
     #[serde(default)]
     pub models_file: Option<String>,
+    /// Name, from `models_file`, of a second model that also reviews every
+    /// mbox submission that names no model, to compare it with `model`; see
+    /// `comparison_review`. Unset means no comparison review.
+    #[serde(default)]
+    pub comparison_model: Option<String>,
     #[serde(default = "default_max_input_tokens")]
     pub max_input_tokens: usize,
     #[serde(default = "default_max_interactions")]
